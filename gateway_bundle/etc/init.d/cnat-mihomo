@@ -1,0 +1,42 @@
+#!/sbin/openrc-run
+
+name="cnat-mihomo"
+description="Static single-node Mihomo TProxy & DoH DNS daemon (non-root minimal caps)"
+
+supervisor="supervise-daemon"
+command="/usr/local/bin/mihomo"
+command_args="-d /etc/mihomo"
+command_user="_mihomo:_mihomo"
+capabilities="^cap_net_admin,^cap_net_bind_service"
+respawn_delay=2
+respawn_max=10
+respawn_period=60
+output_log="/var/log/cnat-mihomo.log"
+error_log="/var/log/cnat-mihomo.log"
+
+depend() {
+    need localmount networking cnat-firewall
+}
+
+start_pre() {
+    if [ ! -f /etc/mihomo/config.yaml ]; then
+        eerror "Missing /etc/mihomo/config.yaml"
+        return 1
+    fi
+    if grep -q "__SET_BY_CNAT_SET_SECRET__" /etc/mihomo/config.yaml; then
+        eerror "AnyTLS password not set yet. Run: /usr/local/sbin/cnat-set-secret"
+        return 1
+    fi
+    # Cap log file size on 4 GB disk (keep last 200 lines if > 5 MiB)
+    if [ -f /var/log/cnat-mihomo.log ]; then
+        sz="$(wc -c < /var/log/cnat-mihomo.log 2>/dev/null || echo 0)"
+        if [ "$sz" -gt 5242880 ]; then
+            tail -n 200 /var/log/cnat-mihomo.log > /var/log/cnat-mihomo.log.tmp && \
+                mv /var/log/cnat-mihomo.log.tmp /var/log/cnat-mihomo.log
+        fi
+    fi
+    touch /var/log/cnat-mihomo.log
+    chown _mihomo:_mihomo /var/log/cnat-mihomo.log
+    chmod 640 /var/log/cnat-mihomo.log
+    su -s /bin/sh _mihomo -c "/usr/local/bin/mihomo -t -d /etc/mihomo" >/dev/null
+}

@@ -1,0 +1,33 @@
+#!/bin/sh
+set -u
+
+echo "=== 1. KERNEL & CLOCK ==="
+echo "UTC Time    : $(date -u)"
+echo "ip_forward  : $(cat /proc/sys/net/ipv4/ip_forward)"
+echo "ipv6_all_dis: $(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
+echo "rp_filter   : eth0=$(cat /proc/sys/net/ipv4/conf/eth0/rp_filter 2>/dev/null) eth1=$(cat /proc/sys/net/ipv4/conf/eth1/rp_filter 2>/dev/null) lo=$(cat /proc/sys/net/ipv4/conf/lo/rp_filter 2>/dev/null)"
+
+echo ""
+echo "=== 2. INTERFACES & POLICY ROUTING ==="
+ip -br -4 addr
+ip -4 route
+ip -4 rule show
+ip -4 route show table 100
+
+echo ""
+echo "=== 3. MIHOMO PROCESS, UID & CAPABILITIES ==="
+PID="$(pidof mihomo 2>/dev/null | awk '{print $1}')"
+if [ -n "$PID" ]; then
+    ps -o pid,user,group,comm | awk -v p="$PID" 'NR==1 || $1==p'
+    grep -E '^(Uid|Gid|CapInh|CapPrm|CapEff|CapBnd|CapAmb):' "/proc/$PID/status"
+else
+    echo "mihomo is NOT running"
+fi
+
+echo ""
+echo "=== 4. ACTUAL LISTENING SOCKETS (EXPECT TCP 7893, TCP 53, UDP 53) ==="
+ss -tunlp
+
+echo ""
+echo "=== 5. NFTABLES ACTIVE RULESET & COUNTERS ==="
+nft list ruleset

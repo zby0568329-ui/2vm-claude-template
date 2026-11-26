@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keep /var/log/cnat-mihomo.log bounded on the 4 GB Gateway disk (max 5 MiB)
+LOG="/var/log/cnat-mihomo.log"
+[ -f "$LOG" ] || exit 0
+SZ="$(wc -c < "$LOG" 2>/dev/null || echo 0)"
+if [ "$SZ" -gt 5242880 ]; then
+    tail -n 200 "$LOG" > "${LOG}.tmp" && cat "${LOG}.tmp" > "$LOG" && rm -f "${LOG}.tmp"
+fi

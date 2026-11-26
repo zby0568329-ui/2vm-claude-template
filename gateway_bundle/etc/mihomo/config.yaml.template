@@ -1,0 +1,50 @@
+mode: rule
+log-level: warning
+ipv6: false
+allow-lan: false
+external-controller: ""
+find-process-mode: off
+unified-delay: false
+
+profile:
+  store-selected: false
+  store-fake-ip: false
+
+dns:
+  enable: true
+  listen: 10.10.56.1:53
+  ipv6: false
+  enhanced-mode: redir-host
+  nameserver:
+    - https://1.1.1.1/dns-query#EXIT-ANYTLS
+
+listeners:
+  - name: lan-tproxy
+    type: tproxy
+    listen: 10.10.56.1
+    port: 7893
+    udp: false
+
+proxies:
+  - name: EXIT-ANYTLS
+    type: anytls
+    server: 93.184.216.34
+    port: 8443
+    password: "__SET_BY_CNAT_SET_SECRET__"
+    sni: proxy.example.com
+    skip-cert-verify: false
+    udp: false
+    idle-session-check-interval: 30
+    idle-session-timeout: 30
+    min-idle-session: 0
+
+rules:
+  - IP-CIDR,127.0.0.0/8,REJECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,REJECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,REJECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,REJECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,REJECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,REJECT,no-resolve
+  - IP-CIDR,198.51.100.53/32,REJECT,no-resolve
+  - IP-CIDR6,::/0,REJECT,no-resolve
+  - MATCH,EXIT-ANYTLS

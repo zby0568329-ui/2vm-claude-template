@@ -1,0 +1,158 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" != "0" ]; then
+    echo "Run as root." >&2
+    exit 1
+fi
+
+NEW_IP="${1:-}"
+# Strict globally-routable public IPv4 validation (excludes RFC1918, CGNAT, loopback,
+# link-local, RFC5737 TEST-NETs, RFC2544 benchmark, multicast, and reserved ranges)
+if ! printf '%s' "$NEW_IP" | awk -F. '
+    NF != 4 { exit 1 }
+    {
+        for (i = 1; i <= 4; i++) {
+            if ($i !~ /^[0-9]+$/ || $i + 0 < 0 || $i + 0 > 255) exit 1
+        }
+        a = $1 + 0; b = $2 + 0; c = $3 + 0; d = $4 + 0
+        if (a == 0 || a == 10 || a == 127 || a >= 224) exit 1
+        if (a == 100 && b >= 64 && b <= 127) exit 1
+        if (a == 169 && b == 254) exit 1
+        if (a == 172 && b >= 16 && b <= 31) exit 1
+        if (a == 192 && b == 0 && (c == 0 || c == 2)) exit 1
+        if (a == 192 && b == 168) exit 1
+        if (a == 198 && (b == 18 || b == 19)) exit 1
+        if (a == 198 && b == 51 && c == 100) exit 1
+        if (a == 203 && b == 0 && c == 113) exit 1
+    }
+'; then
+    echo "Error: invalid or non-routable public IPv4 address: '$NEW_IP'" >&2
+    echo "Usage: cnat-refresh-ip <NEW_VERIFIED_PUBLIC_IPV4>" >&2
+    exit 1
+fi
+
+CFG="/etc/mihomo/config.yaml"
+NFT="/etc/cnat/nftables.nft"
+LOCK_DIR="/run/cnat-config.lock"
+TS="$(date -u +%Y%m%d_%H%M%S)"
+CAND_DIR="/etc/mihomo/.cnat-refresh.$$"
+CAND_NFT="/etc/cnat/.nftables.cand.$$"
+BAK_CFG="${CFG}.bak.${TS}.$$"
+BAK_NFT="${NFT}.bak.${TS}.$$"
+COMMITTED=0
+WAS_RUNNING=0
+STOPPED_SERVICE=0
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "ERROR: another cnat configuration transaction is already running ($LOCK_DIR)." >&2
+    exit 1
+fi
+
+cleanup() {
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rb_fail=0
+        if [ "$COMMITTED" -eq 1 ]; then
+            echo "ERROR: Transaction failed after commit (rc=$rc); rolling back..." >&2
+            if [ -f "$BAK_CFG" ]; then cp -p "$BAK_CFG" "$CFG" || rb_fail=1; fi
+            if [ -f "$BAK_NFT" ]; then cp -p "$BAK_NFT" "$NFT" || rb_fail=1; fi
+            rc-service cnat-firewall reload >/dev/null 2>&1 || rb_fail=1
+        fi
+        if [ "$STOPPED_SERVICE" -eq 1 ] && [ "$WAS_RUNNING" -eq 1 ]; then
+            rc-service cnat-mihomo start >/dev/null 2>&1 || rb_fail=1
+        fi
+        if [ "$COMMITTED" -eq 1 ] || [ "$STOPPED_SERVICE" -eq 1 ]; then
+            if [ "$rb_fail" -eq 0 ]; then
+                echo "ROLLBACK_COMPLETE: restored previous config, firewall, and service state." >&2
+            else
+                echo "ROLLBACK_WARNING: one or more restore commands failed; inspect cnat-verify immediately." >&2
+            fi
+        fi
+    fi
+    rm -rf "$CAND_DIR" "$CAND_NFT" "$LOCK_DIR"
+    exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+if [ ! -f "$CFG" ] || [ ! -f "$NFT" ]; then
+    echo "ERROR: missing $CFG or $NFT" >&2
+    exit 1
+fi
+
+echo "[1/5] Preparing isolated candidate configs (live service untouched)..."
+umask 027
+mkdir -p "$CAND_DIR"
+chown root:_mihomo "$CAND_DIR"
+chmod 750 "$CAND_DIR"
+
+CAND_CFG="${CAND_DIR}/config.yaml"
+awk -v ip="$NEW_IP" -v cntf="${CAND_DIR}/.srv_cnt" '
+    /^[[:space:]]*server:[[:space:]]*/ {
+        print "    server: " ip
+        c++
+        next
+    }
+    { print $0 }
+    END { print c+0 > cntf }
+' "$CFG" > "$CAND_CFG"
+SRV_COUNT="$(cat "${CAND_DIR}/.srv_cnt" 2>/dev/null || echo 0)"
+rm -f "${CAND_DIR}/.srv_cnt"
+if [ "$SRV_COUNT" != "1" ]; then
+    echo "ERROR: expected exactly 1 server: entry in $CFG, found '$SRV_COUNT'" >&2
+    exit 1
+fi
+chown root:_mihomo "$CAND_CFG"
+chmod 640 "$CAND_CFG"
+
+awk -v ip="$NEW_IP" -v cntf="${CAND_DIR}/.nft_cnt" '
+    /set allowed_anytls_v4/ { in_set=1 }
+    in_set && /elements[[:space:]]*=/ {
+        print "        elements = { " ip " }"
+        in_set=0
+        c++
+        next
+    }
+    { print }
+    END { print c+0 > cntf }
+' "$NFT" > "$CAND_NFT"
+NFT_COUNT="$(cat "${CAND_DIR}/.nft_cnt" 2>/dev/null || echo 0)"
+rm -f "${CAND_DIR}/.nft_cnt"
+if [ "$NFT_COUNT" != "1" ]; then
+    echo "ERROR: expected exactly 1 allowed_anytls_v4 elements line in $NFT, found '$NFT_COUNT'" >&2
+    exit 1
+fi
+chown root:root "$CAND_NFT"
+chmod 640 "$CAND_NFT"
+
+echo "[2/5] Pre-validating BOTH candidates BEFORE modifying live system..."
+su -s /bin/sh _mihomo -c "/usr/local/bin/mihomo -t -d $CAND_DIR"
+nft -c -f "$CAND_NFT"
+
+echo "[3/5] Backing up live files, recording service state, and stopping cnat-mihomo..."
+cp -p "$CFG" "$BAK_CFG"
+cp -p "$NFT" "$BAK_NFT"
+if rc-service cnat-mihomo status >/dev/null 2>&1; then
+    WAS_RUNNING=1
+    rc-service cnat-mihomo stop
+    STOPPED_SERVICE=1
+fi
+
+echo "[4/5] Committing validated configs and atomically reloading firewall..."
+COMMITTED=1
+mv "$CAND_CFG" "$CFG"
+mv "$CAND_NFT" "$NFT"
+rc-service cnat-firewall reload
+
+echo "[5/5] Restoring cnat-mihomo..."
+if [ "$WAS_RUNNING" -eq 1 ]; then
+    rc-service cnat-mihomo start
+    STOPPED_SERVICE=0
+fi
+COMMITTED=0
+
+# Keep at most 3 recent backups on 4 GB disk (BusyBox-safe)
+ls -1t "${CFG}".bak.* 2>/dev/null | awk 'NR>3' | while IFS= read -r oldf; do [ -n "$oldf" ] && rm -f "$oldf"; done
+ls -1t "${NFT}".bak.* 2>/dev/null | awk 'NR>3' | while IFS= read -r oldf; do [ -n "$oldf" ] && rm -f "$oldf"; done
+
+echo "DONE: Entry IPv4 refreshed transactionally to $NEW_IP. Run cnat-verify to confirm."

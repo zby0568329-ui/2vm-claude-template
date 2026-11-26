@@ -1,0 +1,161 @@
+#!/sbin/openrc-run
+
+name="cnat-firewall"
+description="Exclusive owner of C-NAT nftables, TProxy policy routing, and WAN (eth0) lifecycle"
+
+extra_started_commands="reload"
+
+WAN_IF="eth0"
+WAN_IP="192.168.68.10/24"
+WAN_GW="192.168.68.2"
+LAN_IF="eth1"
+TPROXY_MARK="0x1"
+RT_TABLE="100"
+NFT_FILE="/etc/cnat/nftables.nft"
+SYSCTL_FILE="/etc/sysctl.d/99-cnat-gateway.conf"
+
+depend() {
+    need localmount networking
+    before cnat-mihomo
+}
+
+wan_down() {
+    ip -4 route flush dev "$WAN_IF" 2>/dev/null || true
+    ip -4 addr flush dev "$WAN_IF" 2>/dev/null || true
+    ip link set dev "$WAN_IF" down 2>/dev/null || true
+}
+
+# Positively confirm WAN exists, is NOT UP, and holds ZERO IPv4 addresses.
+# Any query error returns non-zero (fail-closed: never treat unknown state as down).
+is_wan_confirmed_down() {
+    local link_out addr_out
+    link_out="$(ip -o link show dev "$WAN_IF" 2>/dev/null)" || return 1
+    [ -n "$link_out" ] || return 1
+    if printf '%s\n' "$link_out" | grep -Eq '<[^>]*\bUP\b[^>]*>'; then
+        return 1
+    fi
+    addr_out="$(ip -4 -o addr show dev "$WAN_IF" 2>/dev/null)" || return 1
+    [ -z "$addr_out" ] || return 1
+    return 0
+}
+
+verify_sysctls() {
+    local kv key expected actual
+    for kv in \
+        "net/ipv4/ip_forward=0" \
+        "net/ipv6/conf/all/disable_ipv6=1" \
+        "net/ipv6/conf/default/disable_ipv6=1" \
+        "net/ipv6/conf/eth0/disable_ipv6=1" \
+        "net/ipv6/conf/eth1/disable_ipv6=1" \
+        "net/ipv6/conf/all/forwarding=0" \
+        "net/ipv6/conf/default/forwarding=0" \
+        "net/ipv4/conf/eth0/rp_filter=1" \
+        "net/ipv4/conf/eth1/rp_filter=2" \
+        "net/ipv4/conf/lo/rp_filter=0"
+    do
+        key="${kv%=*}"
+        expected="${kv#*=}"
+        actual="$(cat "/proc/sys/$key" 2>/dev/null || true)"
+        if [ "$actual" != "$expected" ]; then
+            eerror "FATAL sysctl mismatch: $key expected=$expected actual=$actual"
+            return 1
+        fi
+    done
+    return 0
+}
+
+start() {
+    ebegin "Starting cnat-firewall (fail-closed WAN coupling)"
+
+    # 1. Guarantee WAN is positively confirmed DOWN before applying rules
+    wan_down
+    if ! is_wan_confirmed_down; then
+        eerror "Refusing to start: $WAN_IF could not be positively confirmed DOWN"
+        eend 1
+        return 1
+    fi
+
+    # 2. Enforce and strictly verify all required sysctls
+    if ! sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        eerror "FATAL: sysctl -p $SYSCTL_FILE failed; keeping $WAN_IF DOWN"
+        eend 1
+        return 1
+    fi
+    if ! verify_sysctls; then
+        eend 1
+        return 1
+    fi
+
+    # 3. Validate and atomically load nftables BEFORE enabling WAN
+    if ! nft -c -f "$NFT_FILE"; then
+        eerror "nftables syntax/validation failed; keeping $WAN_IF DOWN"
+        eend 1
+        return 1
+    fi
+    if ! nft -f "$NFT_FILE"; then
+        eerror "nftables atomic load failed; keeping $WAN_IF DOWN"
+        eend 1
+        return 1
+    fi
+
+    # 4. Configure TProxy policy routing
+    ip -4 rule del fwmark "$TPROXY_MARK" table "$RT_TABLE" 2>/dev/null || true
+    if ! ip -4 rule add fwmark "$TPROXY_MARK" lookup "$RT_TABLE" pref 100 || \
+       ! ip -4 route replace local 0.0.0.0/0 dev lo table "$RT_TABLE"; then
+        eerror "Policy routing setup failed; keeping $WAN_IF DOWN"
+        eend 1
+        return 1
+    fi
+
+    # 5. Only after firewall + policy route succeed, bring up WAN statically
+    if ! ip link set dev "$WAN_IF" up || \
+       ! ip -4 addr replace "$WAN_IP" dev "$WAN_IF" || \
+       ! ip -4 route replace default via "$WAN_GW" dev "$WAN_IF"; then
+        wan_down
+        eerror "Failed to configure $WAN_IF; reverted to DOWN"
+        eend 1
+        return 1
+    fi
+
+    eend 0
+}
+
+stop() {
+    ebegin "Stopping cnat-firewall (taking WAN down BEFORE removing table inet cnat)"
+
+    # 1. Tear down WAN first and positively confirm DOWN
+    wan_down
+    if ! is_wan_confirmed_down; then
+        eerror "CRITICAL: $WAN_IF could not be confirmed DOWN! Refusing to remove nftables table!"
+        eend 1
+        return 1
+    fi
+
+    # 2. Remove policy routing
+    ip -4 route flush table "$RT_TABLE" 2>/dev/null || true
+    ip -4 rule del fwmark "$TPROXY_MARK" table "$RT_TABLE" 2>/dev/null || true
+
+    # 3. Only remove our own table inet cnat after WAN is positively confirmed DOWN
+    if nft list table inet cnat >/dev/null 2>&1; then
+        nft delete table inet cnat
+        eend $?
+        return $?
+    fi
+    eend 0
+}
+
+reload() {
+    ebegin "Atomically reloading cnat-firewall ruleset"
+    if ! verify_sysctls; then
+        eerror "Sysctl invariant check failed; keeping existing live rules untouched"
+        eend 1
+        return 1
+    fi
+    if ! nft -c -f "$NFT_FILE"; then
+        eerror "Validation failed; keeping existing live rules untouched"
+        eend 1
+        return 1
+    fi
+    nft -f "$NFT_FILE"
+    eend $?
+}

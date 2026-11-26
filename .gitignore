@@ -1,0 +1,22 @@
+# Virtual machine disks, snapshots, NVRAM, locks, and runtime logs (never commit)
+vms/
+
+# Large ISO installers and downloaded binary packages
+installers/
+
+# Large Mihomo binary (~59 MB; official v1.19.34, SHA-256: 0a68807c7c93963bb66d07717fe0f3ac3945b422b525f8a1e19438d278d7ae11)
+gateway_bundle/bin/mihomo
+
+# Local secrets / environment / runtime observations & scratch artifacts
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.pcap
+*.png
+*.tmp
+*.bak
+.cnat-*
+cnat-gate-fixture-*
+cnat-browser-observation*.json

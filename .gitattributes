@@ -1,0 +1,2 @@
+# Preserve exact byte sequences (LF in gateway_bundle & HTML CSP hashes, UTF-8 BOM in PowerShell scripts)
+* -text

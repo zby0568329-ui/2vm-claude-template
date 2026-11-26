@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Xr0vslwYYUJ6pIeWUfpsFEgj7SA/GYDqZZi/QDdKXOk='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>C-NAT Browser Audit</title>
+<style>
+body { font: 1rem/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; color-scheme: light dark; }
+textarea { box-sizing: border-box; width: 100%; margin-block: 1rem; font: .9rem/1.5 monospace; }
+button { font: inherit; margin-inline-end: .5rem; padding: .4rem .65rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>C-NAT Browser Audit</h1>
+<p>This page observes the browser that opened it. It loads no external resources. Local ICE is optional and records candidate types only, with no STUN or signaling server.</p>
+<button id="ice" type="button">Collect local ICE types</button>
+<button id="save" type="button">Download JSON</button>
+<textarea aria-label="Browser observations" id="observation" rows="22" readonly></textarea>
+</main>
+<script>
+function getWebGl() {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 4;
+    const gl = canvas.getContext('webgl', { antialias: false });
+    if (!gl) return { renderer: '', vendor: '', readback: false };
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const result = {
+        renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : '',
+        vendor: info ? gl.getParameter(info.UNMASKED_VENDOR_WEBGL) : '',
+        readback: false
+    };
+    try {
+        const program = gl.createProgram();
+        const shaders = [
+            [gl.VERTEX_SHADER, 'attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }'],
+            [gl.FRAGMENT_SHADER, 'precision mediump float; void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }']
+        ];
+        for (const [type, source] of shaders) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) return result;
+            gl.attachShader(program, shader);
+        }
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return result;
+        gl.useProgram(program);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+        const position = gl.getAttribLocation(program, 'p');
+        gl.enableVertexAttribArray(position);
+        gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const pixels = new Uint8Array(64);
+        gl.readPixels(0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        result.readback = gl.getError() === gl.NO_ERROR &&
+            pixels.every((value, index) => value === [255, 0, 0, 255][index % 4]);
+        return result;
+    } finally {
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+}
+
+function checkCanvas() {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d');
+    if (!context) return false;
+    context.fillStyle = '#00ff00';
+    context.fillRect(0, 0, 1, 1);
+    return context.getImageData(0, 0, 1, 1).data.every((value, index) => value === [0, 255, 0, 255][index]);
+}
+
+async function observeLocalIce() {
+    const result = { status: 'unavailable', host: 0, srflx: 0, prflx: 0, relay: 0, other: 0 };
+    let connection;
+    let timer;
+    try {
+        connection = new RTCPeerConnection({ iceServers: [] });
+        const complete = new Promise(resolve => {
+            connection.onicecandidate = ({ candidate }) => {
+                if (!candidate) {
+                    resolve('complete');
+                } else if (['host', 'srflx', 'prflx', 'relay'].includes(candidate.type)) {
+                    result[candidate.type]++;
+                } else {
+                    result.other++;
+                }
+            };
+            timer = setTimeout(() => resolve('timeout'), 4000);
+        });
+        connection.createDataChannel('audit');
+        await connection.setLocalDescription(await connection.createOffer());
+        result.status = await complete;
+    } catch {
+        result.status = 'unavailable';
+    } finally {
+        clearTimeout(timer);
+        connection?.close();
+    }
+    return result;
+}
+
+const hints = navigator.userAgentData;
+const observation = {
+    schema: 1,
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    language: navigator.language,
+    languages: Array.from(navigator.languages),
+    platform: navigator.platform,
+    userAgent: navigator.userAgent,
+    clientHints: hints ? { platform: hints.platform, mobile: hints.mobile, brands: hints.brands } : null,
+    webgl: getWebGl(),
+    canvas2d: checkCanvas(),
+    ice: null
+};
+const output = document.querySelector('#observation');
+function render() {
+    output.value = JSON.stringify(observation, null, 2);
+}
+render();
+document.querySelector('#ice').addEventListener('click', async event => {
+    event.currentTarget.disabled = true;
+    observation.ice = await observeLocalIce();
+    render();
+});
+document.querySelector('#save').addEventListener('click', () => {
+    const url = URL.createObjectURL(new Blob([output.value], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'cnat-browser-observation.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+</script>
+</body>
+</html>
