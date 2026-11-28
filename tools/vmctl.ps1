@@ -17,7 +17,7 @@
       .\vmctl.ps1 exec gw "cnat-verify | head -n 40"
       .\vmctl.ps1 suspend all
       .\vmctl.ps1 resume all -AllowUncheckedStart  # maintenance only
-      .\vmctl.ps1 screen work .\work_screen.png
+      .\vmctl.ps1 screen work C:\2vm-claude\work_screen.png
       .\stop_cnat.ps1
 #>
 param(
@@ -26,7 +26,7 @@ param(
     [string]$Action,
 
     [Parameter(Position = 1)]
-    [ValidateSet('gw','work','all','enable','disable','list','add','remove','')]
+    [ValidateSet('gw','work','all','enable','disable','list','add','remove','file','files','')]
     [string]$Target = 'all',
 
     [Parameter(Position = 2)]
@@ -42,6 +42,11 @@ param(
     [switch]$Writable,
     [switch]$AllowSensitive,
     [switch]$AllowUncheckedStart,
+    [string]$GuestName = '',
+    [switch]$CopyOnly,
+    [switch]$PushOnly,
+    [switch]$NormalizeTimestamp,
+    [scriptblock]$Inspector = $null,
     [ValidateRange(5,600)][int]$OperationTimeoutSeconds = 120,
     [string]$User = '',
     [string]$Pass = ''
@@ -53,8 +58,12 @@ $ProgressPreference = 'SilentlyContinue'
 
 Assert-CnatRawStartAllowed $Action $Target -AllowUncheckedStart:$AllowUncheckedStart
 
+if ($Action -eq 'share' -and $Target -eq 'file' -and $Writable) {
+    throw 'Single-file isolated share is strictly read-only. Use -PushOnly or a separate output directory for guest writes.'
+}
+
 $Vmrun = $CnatVmrun
-if (-not (Test-Path $Vmrun)) {
+if (-not ($Action -eq 'share' -and $Target -eq 'files') -and -not (Test-Path $Vmrun)) {
     throw "vmrun.exe not found at $Vmrun"
 }
 
@@ -218,6 +227,9 @@ switch ($Action) {
             throw "Usage: vmctl.ps1 push <gw|work> <HostFile> <GuestPath>"
         }
         $c = Get-GuestCreds $Target
+        if (Test-CnatHostOnlyReviewName ([IO.Path]::GetFileName([IO.Path]::GetFullPath($Arg1)).TrimEnd(' ','.'))) {
+            throw 'Refused host-only CNAT redaction state.'
+        }
         Invoke-Vmrun @('-gu', $c.User, '-gp', $c.Pass, 'CopyFileFromHostToGuest', $Vms[$Target].Vmx, $Arg1, $Arg2)
         Write-Output "PUSH_OK: $Arg1 -> ${Target}:$Arg2"
     }
@@ -241,11 +253,12 @@ switch ($Action) {
     }
 
     'share' {
+        . (Join-Path $PSScriptRoot 'cnat_file_stage.ps1')
         $workVmx = $Vms['work'].Vmx
-        $shareMutex = [Threading.Mutex]::new($false,'Local\CNAT_DualVM_Lifecycle')
+        $shareMutex = [Threading.Mutex]::new($false,'Local\CNAT_Lifecycle')
         $shareLocked = $false
         try {
-            if ($Target -ne 'list') {
+            if ($Target -notin 'list','files') {
                 $shareLocked = $shareMutex.WaitOne(0)
                 if (-not $shareLocked) { throw 'Another guarded lifecycle or share operation is active.' }
             }
@@ -278,6 +291,43 @@ switch ($Action) {
                         Invoke-Vmrun -VmArgs $Arguments
                     }
                 }
+                'file' {
+                    if (-not $Arg1 -or -not $Arg2) {
+                        throw 'Usage: vmctl.ps1 share file <Alias> <HostFilePath> [-GuestName <SafeName>] [-CopyOnly] [-PushOnly] [-NormalizeTimestamp] [-AllowSensitive]'
+                    }
+                    $options = @{ Alias=$Arg1; SourcePath=$Arg2; GuestName=$GuestName
+                        CopyOnly=($CopyOnly -or $PushOnly); NormalizeTimestamp=$NormalizeTimestamp; AllowSensitive=$AllowSensitive
+                        Inspector=$Inspector }
+                    if ($PushOnly) {
+                        . (Join-Path $PSScriptRoot 'cnat_cli_common.ps1')
+                        $options.StageRoot = Join-Path ([IO.Path]::GetTempPath()) ('.cnat-file-push-' + [Guid]::NewGuid().ToString('N'))
+                        $staged = $null
+                        try {
+                            $staged = New-CnatStagedFile @options
+                            $c = Get-GuestCreds 'work'
+                            $destination = Invoke-CnatFilePush $staged $c.Pass
+                            if ($Inspector) { "SHARE_FILE_PUSHED: $($staged.Mode)" }
+                            else { "SHARE_FILE_PUSHED: $destination ($($staged.Mode))" }
+                        } finally {
+                            if ($staged) { $null = Remove-CnatStagedFile $staged.Alias $options.StageRoot }
+                        }
+                    } else {
+                        $staged = New-CnatStagedFile @options
+                        try {
+                            Add-CnatStagedShare -Vmx $workVmx -Staged $staged -AllowSensitive:$AllowSensitive -VmCommand {
+                                param([string[]]$Arguments)
+                                Invoke-Vmrun -VmArgs $Arguments
+                            }
+                        } catch {
+                            try { $null = Remove-CnatStagedFile $Arg1 }
+                            catch { Write-Warning 'Could not remove staging after the failed HGFS mount.' }
+                            throw
+                        }
+                        if ($Inspector) { "SHARE_FILE_ADDED: $($staged.Mode), readonly" }
+                        else { "SHARE_FILE_ADDED: /mnt/hgfs/$($staged.Alias)/$($staged.GuestName) ($($staged.Mode), readonly)" }
+                    }
+                }
+                'files' { Get-CnatStagedFiles }
                 'remove' {
                     if (-not $Arg1) {
                         throw "Usage: vmctl.ps1 share remove <EnglishAlias>"
@@ -289,10 +339,12 @@ switch ($Action) {
                         Write-CnatShareCleanupStatus $map
                     }
                     if (@(Get-CnatShareAliasSlots $map $Arg1).Count) { throw "Share '$Arg1' remains configured in the workstation VMX." }
+                    try { $null = Remove-CnatStagedFile $Arg1 }
+                    catch { Write-Warning "Could not clean up staged alias '$Arg1'." }
                     Write-Output "SHARE_REMOVED: $Arg1"
                 }
                 default {
-                    throw "Usage: vmctl.ps1 share <enable|disable|list|add|remove> [Alias] [HostFolderPath] [-ReadOnly|-Writable] [-AllowSensitive]"
+                    throw "Usage: vmctl.ps1 share <enable|disable|list|add|file|files|remove> [Alias] [HostFolderPath] [-ReadOnly|-Writable] [-AllowSensitive]"
                 }
             }
         } finally {

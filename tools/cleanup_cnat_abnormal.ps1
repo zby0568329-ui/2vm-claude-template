@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([switch]$Force, [switch]$NoPause)
+param([switch]$Force, [switch]$NoPause, [hashtable]$HabitOptions = @{})
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -16,7 +16,7 @@ function Get-CnatToolsState([string]$VmxPath) {
     $state
 }
 
-function Stop-CnatAbnormalStack([switch]$AllowGatewayPrompt, [switch]$NoPauseMode) {
+function Stop-CnatAbnormalStack([switch]$AllowGatewayPrompt, [switch]$NoPauseMode, [ref]$WorkStoppedAt) {
     $running = @(Get-CnatRunning)
     if ($CnatVmx.work -in $running) {
         $toolsState = Get-CnatToolsState $CnatVmx.work
@@ -36,6 +36,7 @@ function Stop-CnatAbnormalStack([switch]$AllowGatewayPrompt, [switch]$NoPauseMod
         if ($CnatVmx.work -in @(Get-CnatRunning)) {
             throw '工作机仍在 VMware 运行列表中，为保障零逃逸隔离已中止关闭网关。'
         }
+        if ($null -ne $WorkStoppedAt) { $WorkStoppedAt.Value = [DateTimeOffset]::UtcNow }
         Write-Host '[OK] 已确认工作机完全停机。' -ForegroundColor Green
     }
 
@@ -63,10 +64,174 @@ function Stop-CnatAbnormalStack([switch]$AllowGatewayPrompt, [switch]$NoPauseMod
     }
 }
 
-$mutex = [Threading.Mutex]::new($false,'Local\CNAT_DualVM_Lifecycle')
+function Test-CnatLockHolderAlive([int]$ProcessId, [long]$StartFileTime, [string]$ExeName) {
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { return $false }
+    $expectedName = [IO.Path]::GetFileNameWithoutExtension($ExeName)
+    if ($proc.ProcessName -ine $expectedName) { return $false }
+    if ($StartFileTime -gt 0) {
+        try {
+            $actualFileTime = $proc.StartTime.ToFileTimeUtc()
+            if ($actualFileTime -ne $StartFileTime) { return $false }
+        } catch {
+            # Process exists with matching PID and name, but StartTime is unreadable; fail closed.
+            return $true
+        }
+    }
+    return $true
+}
+
+function Get-CnatTargetLockPaths([string[]]$VmxPaths) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $result = [Collections.Generic.List[string]]::new()
+    foreach ($vmx in $VmxPaths) {
+        if (-not $vmx) { continue }
+        $vmxLock = "$vmx.lck"
+        if ((Test-Path -LiteralPath $vmxLock) -and $seen.Add($vmxLock)) {
+            $result.Add($vmxLock)
+        }
+        $dir = Split-Path -Path $vmx -Parent
+        if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) {
+            $base = [IO.Path]::GetFileNameWithoutExtension($vmx)
+            if ($base) {
+                foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Filter "$base*.vmdk.lck" -ErrorAction SilentlyContinue)) {
+                    if ($seen.Add($entry.FullName)) { $result.Add($entry.FullName) }
+                }
+            }
+        }
+    }
+    $result.ToArray()
+}
+
+function Get-CnatVmwareLockState([string]$LockPath) {
+    if ([string]::IsNullOrWhiteSpace($LockPath) -or -not (Test-Path -LiteralPath $LockPath)) {
+        return [pscustomobject]@{ Path=$LockPath; Status='absent'; LiveHolders=@(); StaleHolders=@(); Detail='' }
+    }
+    $item = Get-Item -LiteralPath $LockPath -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return [pscustomobject]@{ Path=$LockPath; Status='unknown'; LiveHolders=@(); StaleHolders=@(); Detail='锁路径不是常规目录或为符号链接/联接点' }
+    }
+    $children = @(Get-ChildItem -LiteralPath $LockPath -Force -ErrorAction Stop)
+    if ($children.Count -eq 0) {
+        if (@(Get-Process -Name 'vmware-vmx' -ErrorAction SilentlyContinue).Count -gt 0) {
+            return [pscustomobject]@{ Path=$LockPath; Status='unknown'; LiveHolders=@(); StaleHolders=@(); Detail='空锁目录且仍有活动 vmware-vmx 进程' }
+        }
+        return [pscustomobject]@{ Path=$LockPath; Status='stale'; LiveHolders=@(); StaleHolders=@(); Detail='空锁目录' }
+    }
+    $isVmxLockDir = $LockPath.EndsWith('.vmx.lck',[StringComparison]::OrdinalIgnoreCase)
+    $live = [Collections.Generic.List[object]]::new()
+    $stale = [Collections.Generic.List[object]]::new()
+    foreach ($child in $children) {
+        if ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $child.Name.EndsWith('.lck',[StringComparison]::OrdinalIgnoreCase)) {
+            return [pscustomobject]@{ Path=$LockPath; Status='unknown'; LiveHolders=@($live); StaleHolders=@($stale); Detail="包含非标准锁项：$($child.Name)" }
+        }
+        $content = ''
+        try {
+            $content = [IO.File]::ReadAllText($child.FullName)
+        } catch {
+            return [pscustomobject]@{ Path=$LockPath; Status='unknown'; LiveHolders=@($live); StaleHolders=@($stale); Detail="锁文件无法读取（可能被占用）：$($child.Name)" }
+        }
+        $m = [regex]::Match($content, '(?:^|\s)(?<pid>\d+)-(?<start>\d+)\((?<exe>[^()]+)\)(?:\s|$)')
+        if (-not $m.Success) {
+            return [pscustomobject]@{ Path=$LockPath; Status='unknown'; LiveHolders=@($live); StaleHolders=@($stale); Detail="无法解析锁文件格式：$($child.Name)" }
+        }
+        $holderPid = 0
+        $holderStart = 0L
+        if (-not [int]::TryParse($m.Groups['pid'].Value,[ref]$holderPid) -or -not [long]::TryParse($m.Groups['start'].Value,[ref]$holderStart)) {
+            return [pscustomobject]@{ Path=$LockPath; Status='unknown'; LiveHolders=@($live); StaleHolders=@($stale); Detail="锁文件进程信息无效：$($child.Name)" }
+        }
+        $holderExe = $m.Groups['exe'].Value.Trim()
+        $holder = [pscustomobject]@{
+            FileName = $child.Name
+            Pid      = $holderPid
+            Start    = $holderStart
+            Exe      = $holderExe
+            IsUiOnly = ($isVmxLockDir -and $child.Name -cmatch '^M\d+\.lck$' -and $holderExe -ieq 'vmware.exe')
+        }
+        if (Test-CnatLockHolderAlive $holderPid $holderStart $holderExe) {
+            $live.Add($holder)
+        } else {
+            $stale.Add($holder)
+        }
+    }
+    if ($live.Count -gt 0) {
+        $allUiOnly = ($stale.Count -eq 0) -and (@($live | Where-Object { -not $_.IsUiOnly }).Count -eq 0)
+        $desc = ($live | ForEach-Object { "$($_.Exe), PID=$($_.Pid)" }) -join '; '
+        if ($allUiOnly) {
+            return [pscustomobject]@{ Path=$LockPath; Status='ui_only'; LiveHolders=@($live); StaleHolders=@(); Detail=$desc }
+        }
+        return [pscustomobject]@{ Path=$LockPath; Status='live_blocking'; LiveHolders=@($live); StaleHolders=@($stale); Detail=$desc }
+    }
+    $staleDesc = ($stale | ForEach-Object { "$($_.Exe), PID=$($_.Pid)" }) -join '; '
+    return [pscustomobject]@{ Path=$LockPath; Status='stale'; LiveHolders=@(); StaleHolders=@($stale); Detail=$staleDesc }
+}
+
+function Resolve-CnatVmwareLocks {
+    param(
+        [string[]]$VmxPaths,
+        [switch]$AllowCleanStale,
+        [int]$WaitSeconds = 5
+    )
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($WaitSeconds)
+    $states = @()
+    do {
+        $paths = @(Get-CnatTargetLockPaths $VmxPaths)
+        $states = @(foreach ($p in $paths) { Get-CnatVmwareLockState $p })
+        $hasLiveBlocking = @($states | Where-Object { $_.Status -ceq 'live_blocking' }).Count -gt 0
+        if (-not $hasLiveBlocking -or [DateTimeOffset]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Seconds 1
+    } while ($true)
+
+    $blockers = [Collections.Generic.List[string]]::new()
+    $infos = [Collections.Generic.List[string]]::new()
+    $cleaned = [Collections.Generic.List[string]]::new()
+    foreach ($s in $states) {
+        switch ($s.Status) {
+            'absent' {}
+            'ui_only' {
+                $infos.Add("VMware 控制台界面 ($($s.Detail)) 仍持有标签锁，无活动 vmware-vmx 进程，不影响下次冷启动：$($s.Path)")
+            }
+            'stale' {
+                if ($AllowCleanStale) {
+                    try {
+                        $recheck = Get-CnatVmwareLockState $s.Path
+                        if ($recheck.Status -ceq 'stale') {
+                            Remove-Item -LiteralPath $s.Path -Recurse -Force -ErrorAction Stop
+                            $cleaned.Add("已自动清理已失效的残留 VMware 锁目录 ($($s.Detail))：$($s.Path)")
+                        } elseif ($recheck.Status -ceq 'ui_only') {
+                            $infos.Add("VMware 控制台界面 ($($recheck.Detail)) 仍持有标签锁，无活动 vmware-vmx 进程，不影响下次冷启动：$($recheck.Path)")
+                        } elseif ($recheck.Status -cne 'absent') {
+                            $blockers.Add("VMware 锁目录状态在清理前发生变化 ($($recheck.Status): $($recheck.Detail))：$($recheck.Path)")
+                        }
+                    } catch {
+                        $blockers.Add("无法自动清理已失效的 VMware 锁目录 ($($_.Exception.Message))：$($s.Path)")
+                    }
+                } else {
+                    $blockers.Add("发现已失效的残留 VMware 锁目录 ($($s.Detail))，请确认并清理（或使用 -Force）：$($s.Path)")
+                }
+            }
+            'live_blocking' {
+                $blockers.Add("VMware 锁目录仍被活动进程占用 ($($s.Detail))：$($s.Path)")
+            }
+            default {
+                $blockers.Add("检测到无法确认安全性的 VMware 锁目录 ($($s.Detail))：$($s.Path)")
+            }
+        }
+    }
+    [pscustomobject]@{
+        States   = $states
+        Infos    = @($infos)
+        Cleaned  = @($cleaned)
+        Blockers = @($blockers)
+    }
+}
+
+$mutex = [Threading.Mutex]::new($false,'Local\CNAT_Lifecycle')
 $locked = $false
 $exitCode = 1
 $originalSecret = $env:CNAT_GW_PASS
+$workStoppedAt = $null
+$cleanupConfirmed = [bool]$Force
 try {
     $locked = $mutex.WaitOne(0)
     if (-not $locked) { throw '另一个启停或共享操作正在进行，请先等待其结束或关闭对应窗口。' }
@@ -89,27 +254,35 @@ try {
                 $exitCode = 0
                 return
             }
+            $cleanupConfirmed = $true
         }
-        Stop-CnatAbnormalStack -AllowGatewayPrompt -NoPauseMode:$NoPause
+        Stop-CnatAbnormalStack -AllowGatewayPrompt -NoPauseMode:$NoPause -WorkStoppedAt ([ref]$workStoppedAt)
     } else {
         Write-Host '[OK] 双机当前均已停机，无需执行强停。' -ForegroundColor Green
     }
 
     $afterRunning = @(Get-CnatRunning)
+    if ($CnatVmx.work -in $afterRunning) { $workStoppedAt = $null }
     if ($CnatVmx.work -in $afterRunning -or $CnatVmx.gw -in $afterRunning) {
         throw 'VMware 仍报告至少一台目标 VM 在运行。'
     }
 
     $blockers = [Collections.Generic.List[string]]::new()
-    $lockPaths = @("$($CnatVmx.work).lck","$($CnatVmx.gw).lck")
-    if (@($lockPaths | Where-Object { Test-Path -LiteralPath $_ }).Count) {
-        Start-Sleep -Seconds 1
-    }
-    foreach ($lockPath in $lockPaths) {
-        if (Test-Path -LiteralPath $lockPath) {
-            $blockers.Add("仍存在 VMware 锁目录（请确认无残留 vmware-vmx 进程占用）：$lockPath")
+    $targetVmxList = @($CnatVmx.work,$CnatVmx.gw)
+    if (-not $cleanupConfirmed -and -not $NoPause) {
+        $previewStale = @(@(foreach ($p in @(Get-CnatTargetLockPaths $targetVmxList)) { Get-CnatVmwareLockState $p }) | Where-Object { $_.Status -ceq 'stale' })
+        if ($previewStale.Count) {
+            Write-Host ''
+            Write-Host "检测到 $($previewStale.Count) 个已失效的残留 VMware 锁目录（原进程已退出）：" -ForegroundColor Yellow
+            foreach ($st in $previewStale) { Write-Host "  - $($st.Path) ($($st.Detail))" -ForegroundColor Yellow }
+            $cleanPrompt = Read-Host '输入 y 并回车确认清理这些已失效的锁目录（直接回车跳过）'
+            if ($cleanPrompt -cmatch '^[yY]$') { $cleanupConfirmed = $true }
         }
     }
+    $lockReport = Resolve-CnatVmwareLocks -VmxPaths $targetVmxList -AllowCleanStale:$cleanupConfirmed
+    foreach ($msg in $lockReport.Infos) { Write-Host "[INFO] $msg" -ForegroundColor DarkGray }
+    foreach ($msg in $lockReport.Cleaned) { Write-Host "[OK] $msg" -ForegroundColor Green }
+    foreach ($msg in $lockReport.Blockers) { $blockers.Add($msg) }
 
     try {
         $hgfsDisabled = Test-VmxBoundary
@@ -143,6 +316,12 @@ try {
 } catch {
     Write-Host "[FAIL] $($_.Exception.Message)" -ForegroundColor Red
 } finally {
+    if ($null -ne $workStoppedAt) {
+        try {
+            . (Join-Path $PSScriptRoot 'cnat_usage_habits.ps1')
+            $null = Stop-CnatUsageSession -StopReason 'abnormal_cleanup' -AtUtc $workStoppedAt -NoNotification:$NoPause @HabitOptions
+        } catch { Write-Warning 'C-NAT usage end could not be recorded.' -WarningAction Continue }
+    }
     [Environment]::SetEnvironmentVariable('CNAT_GW_PASS',$originalSecret,'Process')
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

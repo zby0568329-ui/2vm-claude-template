@@ -5,7 +5,8 @@ param(
     [ValidateRange(0,65535)][int]$ExpectedEntryPort = 0,
     [ValidateRange(0,100)][int]$MaxFraudScore = 25,
     [switch]$HeadlessWork,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [hashtable]$HabitOptions = @{}
 )
 
 $ErrorActionPreference = 'Stop'
@@ -206,15 +207,27 @@ function Open-WorkstationConsole([int]$TimeoutSeconds = 15) {
     throw 'The C-NAT-Workstation console window was not confirmed.'
 }
 
-$mutex = [Threading.Mutex]::new($false,'Local\CNAT_DualVM_Lifecycle')
+$mutex = [Threading.Mutex]::new($false,'Local\CNAT_Lifecycle')
 $locked = $false
 $workMayHaveStarted = $false
 $released = $false
+$preLaunchAlerted = $false
 $exitCode = 1
 $originalSecrets = @{ CNAT_GW_PASS=$env:CNAT_GW_PASS; CNAT_WORK_PASS=$env:CNAT_WORK_PASS }
 try {
     $locked = $mutex.WaitOne(0)
     if (-not $locked) { throw 'Another startup or shutdown operation is active.' }
+    if (-not $NoPause) {
+        try {
+            . (Join-Path $PSScriptRoot 'cnat_usage_habits.ps1')
+            $briefingOptions = @{}
+            foreach ($key in 'HistoryPath','NodeTimeZone','Days','NightStartHour','NightEndHour','Threshold','HolidayLookaheadDays') {
+                if ($HabitOptions -and $HabitOptions.ContainsKey($key)) { $briefingOptions[$key] = $HabitOptions[$key] }
+            }
+            $briefing = Write-CnatUsageBriefing @briefingOptions -EnableEarlyAlert -PassThru
+            $preLaunchAlerted = [bool]$briefing.EarlyAlert
+        } catch { Write-Warning 'C-NAT usage briefing could not be displayed.' -WarningAction Continue }
+    }
     $entryPolicy = Resolve-CnatExpectedEntryPolicy $bundle $ExpectedEntryIp $ExpectedEntryPort
     $ExpectedEntryIp = $entryPolicy.Ip
     $ExpectedEntryPort = $entryPolicy.Port
@@ -315,6 +328,14 @@ echo RELEASED=1
     $released = $true
     $exitCode = 0
     Write-Host "[GREEN] $($passed.Count) 项核验通过，网关业务流量已放行。出口 $ExpectedExitIp。" -ForegroundColor Green
+    try {
+        . (Join-Path $PSScriptRoot 'cnat_usage_habits.ps1')
+        $sessionHabitOptions = @{}
+        if ($HabitOptions) { $sessionHabitOptions = $HabitOptions.Clone() }
+        $sessionHabitOptions.Remove('NodeTimeZone')
+        $sessionHabitOptions.Remove('HolidayLookaheadDays')
+        $null = Start-CnatUsageSession -NodeTimeZone $work.timezone -AtUtc ([DateTimeOffset]::UtcNow) -AlreadyAlerted:$preLaunchAlerted -NoNotification:$NoPause @sessionHabitOptions
+    } catch { Write-Warning 'C-NAT usage start could not be recorded.' -WarningAction Continue }
 } catch {
     Write-Host "[FAIL] $($_.Exception.Message)" -ForegroundColor Red
 } finally {

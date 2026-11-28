@@ -1,9 +1,21 @@
-# Shared cold-start and on-demand boundary checks. Dot-sourcing only defines helpers.
+﻿# Shared cold-start and on-demand boundary checks. Dot-sourcing only defines helpers.
 
 function Read-Guest([string]$Vm, [string]$Command) {
     $r = Invoke-CnatGuest $Vm $Command
     if ($r.Code -ne 0) { throw "VMCI $Vm failed (exit=$($r.Code)): $($r.Text)" }
     $r.Text
+}
+
+function Assert-CnatWorkSerialPolicy([hashtable]$Map) {
+    $enabled = @($Map.Keys | Where-Object { $_ -match '^serial\d+\.present$' -and $Map[$_] -eq 'TRUE' })
+    if ($Map['serial0.fileType'] -ieq 'network' -or ($enabled.Count -gt 0 -and (
+        $enabled.Count -ne 1 -or $enabled[0] -ine 'serial0.present' -or
+        $Map['serial0.fileType'] -cne 'pipe' -or
+        $Map['serial0.fileName'] -cne '\\.\pipe\cnat-work-ssh' -or
+        $Map['serial0.pipe.endPoint'] -cne 'server'
+    ))) {
+        throw 'Workstation VMX serial port configuration violates the zero-port Named Pipe policy.'
+    }
 }
 
 function Test-VmxBoundary {
@@ -30,6 +42,10 @@ function Test-VmxBoundary {
         $w['usb.generic.autoconnect'] -ne 'FALSE' -or $w['isolation.tools.hgfs.disable'] -notin 'TRUE','FALSE') {
         throw 'VMX topology, LAN segment, or device isolation disagrees with the baseline.'
     }
+    if (@($g.Keys | Where-Object { $_ -match '^serial\d+\.present$' -and $g[$_] -eq 'TRUE' }).Count) {
+        throw 'Gateway VMX must not enable serial ports.'
+    }
+    Assert-CnatWorkSerialPolicy $w
     $w['isolation.tools.hgfs.disable']
 }
 

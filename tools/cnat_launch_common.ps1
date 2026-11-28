@@ -7,13 +7,21 @@ $CnatVmx = @{
     work = Join-Path $CnatRoot 'vms\C-NAT-Workstation\C-NAT-Workstation.vmx'
 }
 
-function Invoke-CnatNative([string]$Program, [string[]]$Arguments, [int]$TimeoutSeconds = 30, [hashtable]$EnvironmentVariables) {
+function ConvertTo-CnatNativeArgument([string]$Argument) {
+    $quoted = [regex]::Replace($Argument, '(\\*)"', '$1$1\"')
+    '"' + [regex]::Replace($quoted, '(\\+)$', '$1$1') + '"'
+}
+
+function Invoke-CnatNative([string]$Program, [string[]]$Arguments, [int]$TimeoutSeconds = 30,
+    [hashtable]$EnvironmentVariables, [string]$WorkingDirectory, [Text.Encoding]$OutputEncoding) {
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $Program
-    $info.Arguments = (@(foreach ($argument in $Arguments) {
-        $quoted = [regex]::Replace([string]$argument, '(\\*)"', '$1$1\"')
-        '"' + [regex]::Replace($quoted, '(\\+)$', '$1$1') + '"'
-    }) -join ' ')
+    $info.Arguments = (@(foreach ($argument in $Arguments) { ConvertTo-CnatNativeArgument $argument })) -join ' '
+    if ($WorkingDirectory) { $info.WorkingDirectory = $WorkingDirectory }
+    if ($OutputEncoding) {
+        $info.StandardOutputEncoding = $OutputEncoding
+        $info.StandardErrorEncoding = $OutputEncoding
+    }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -133,7 +141,8 @@ function Test-PublicIp([string]$Address) {
         -not ($a -eq 100 -and $b -ge 64 -and $b -le 127) -and -not ($a -eq 169 -and $b -eq 254) -and
         -not ($a -eq 172 -and $b -ge 16 -and $b -le 31) -and -not ($a -eq 192 -and ($b -eq 168 -or ($b -eq 0 -and $c -in 0,2))) -and
         -not ($a -eq 198 -and $b -in 18,19) -and
-        -not ($a -eq 198 -and $b -eq 51 -and $c -eq 100) -and -not ($a -eq 203 -and $b -eq 0 -and $c -eq 113) )
+        -not ($a -eq 198 -and $b -eq 51 -and $c -eq 100) -and -not ($a -eq 203 -and $b -eq 0 -and $c -eq 113) -and
+        $Address -ne '203.0.113.53')
 }
 
 function Get-CnatEntryPolicyFromText([string]$Nft, [string]$Mihomo) {
@@ -256,6 +265,10 @@ function Resolve-CnatShareDirectory([string]$Path) {
     $full
 }
 
+function Test-CnatHostOnlyReviewName([string]$Name) {
+    $Name -match '\A\.cnat-(?:redact-vault|redact-rules|review-config)(?:[.-]|\z)'
+}
+
 function Get-CnatShareSensitivePaths([string]$Directory) {
     $pending = [Collections.Generic.Stack[object]]::new()
     $pending.Push(@{Path=$Directory; Depth=0})
@@ -263,6 +276,7 @@ function Get-CnatShareSensitivePaths([string]$Directory) {
     while ($pending.Count) {
         $current = $pending.Pop()
         foreach ($entry in ([IO.DirectoryInfo]::new($current.Path)).EnumerateFileSystemInfos()) {
+            if (Test-CnatHostOnlyReviewName $entry.Name) { throw 'Refused share containing host-only CNAT redaction state.' }
             $relative = $entry.FullName.Substring($Directory.Length + 1)
             if ((++$scanned) -gt 20000 -or $current.Depth -ge 16 -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Share inspection cannot safely cover '$relative' (scan limit or linked path). Stage a clean working copy."
@@ -270,6 +284,8 @@ function Get-CnatShareSensitivePaths([string]$Directory) {
             if ($entry.Name -in '.git','.hg','.sl','.jj','.husky','.githooks' -or
                 ($entry -is [IO.DirectoryInfo] -and (Test-CnatBareGitLayout $entry)) -or
                 $entry.Name -match '^(?:\.env(?:\..*)?|\.mcp\.json|CLAUDE\.md|\.ssh|id_rsa|id_ed25519)$|\.(pem|key)$' -or
+                $entry.Name -in '.vscode','.idea','desktop.ini','Thumbs.db','.aws','.kube','.docker','.gnupg','.npmrc','.pypirc','.netrc' -or
+                $entry.Extension -in '.pfx','.p12','.kdbx','.ovpn' -or
                 $relative -match '(?:^|\\)\.claude\\settings(?:\.local)?\.json$') {
                 $relative
             }

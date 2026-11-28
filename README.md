@@ -74,3 +74,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\check_cnat_live.
 ```
 
 > **仓库不包含的大件与敏感文件**：虚拟机磁盘与快照（`vms/`）、OS 安装 ISO（`installers/`）、`gateway_bundle/bin/mihomo` 二进制（官方 `v1.19.34` Linux amd64，SHA-256 见 `.gitignore`）以及任何真实密码/凭据。
+
+---
+
+## 贡献者 / Contributors
+
+- **Project Owner** — 架构方向、需求设计与实机验收
+- **Antigravity (Google DeepMind / Gemini)** — 系统架构设计、双向氢脱敏与安全审计、零端口 Named Pipe 方案联调与安全代码审查
+- **Codex (OpenAI / GPT)** — 核心模块实现、Win32 重叠 I/O 串口中继、自动化离线回归测试套件与盲测防御审计
